@@ -183,3 +183,94 @@ function Join-MarkdownLines {
 
     return [string]::Join([Environment]::NewLine, $Lines) + [Environment]::NewLine
 }
+
+function Test-IsTechnicalCodexTitle {
+    param([AllowNull()][string]$Title)
+
+    if ([string]::IsNullOrWhiteSpace($Title)) {
+        return $true
+    }
+
+    $trimmed = $Title.Trim()
+    if ($trimmed -match '^rollout-\d{4}-\d{2}-\d{2}[Tt]\d{2}-\d{2}-\d{2}-') {
+        return $true
+    }
+
+    if ($trimmed -match '^[0-9a-f]{8}-[0-9a-f-]{20,}$') {
+        return $true
+    }
+
+    return $false
+}
+
+function Get-ReadableCodexTitle {
+    param(
+        [AllowNull()][string]$ThreadName,
+        [AllowNull()][string]$FallbackText
+    )
+
+    $thread = if ($null -eq $ThreadName) { '' } else { $ThreadName.Trim() }
+    if (-not (Test-IsTechnicalCodexTitle -Title $thread)) {
+        return $thread
+    }
+
+    $fallback = if ($null -eq $FallbackText) { '' } else { ($FallbackText -replace '\s+', ' ').Trim() }
+    if (-not [string]::IsNullOrWhiteSpace($fallback)) {
+        if ($fallback -match '^(you are|repository:|project summary:)' ) {
+            $fallback = ''
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($fallback)) {
+        $fallback = [regex]::Replace($fallback, '^["'']+|["'':. ]+$', '')
+        $fallback = [regex]::Replace($fallback, '^(you are|repository:|project summary:)\s*', '', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($fallback.Length -gt 90) {
+            $fallback = $fallback.Substring(0, 90).Trim()
+        }
+        if (-not [string]::IsNullOrWhiteSpace($fallback)) {
+            return $fallback
+        }
+    }
+
+    if ($thread -match '^rollout-\d{4}-\d{2}-\d{2}[Tt]\d{2}-\d{2}-\d{2}-(.+)$') {
+        $remainder = $matches[1]
+        $remainder = [regex]::Replace($remainder, '-[0-9a-f]{8}-[0-9a-f-]{20,}$', '')
+        $remainder = [regex]::Replace($remainder, '-[0-9a-f]{8}$', '')
+        if (-not [string]::IsNullOrWhiteSpace($remainder)) {
+            return $remainder
+        }
+    }
+
+    return 'codex-session'
+}
+
+function Get-CodexNoteFileName {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Title,
+        [Parameter(Mandatory = $true)]
+        [datetimeoffset]$CreatedAt,
+        [Parameter(Mandatory = $true)]
+        [string]$SessionId,
+        [Parameter(Mandatory = $true)]
+        [string]$TargetDir,
+        [string[]]$ExistingSessionPaths = @()
+    )
+
+    $normalizedTitle = Get-ReadableCodexTitle -ThreadName $Title -FallbackText ''
+    $slug = ConvertTo-Slug -Value $normalizedTitle
+    $baseName = '{0}_{1}.md' -f $slug, $CreatedAt.ToString('dd-HHmm')
+    $candidate = Join-Path $TargetDir $baseName
+    if ((-not (Test-Path -LiteralPath $candidate)) -or (@($ExistingSessionPaths) -contains $candidate)) {
+        return $baseName
+    }
+
+    $shortSession = if ($SessionId.Length -ge 4) { $SessionId.Substring(0, 4).ToLowerInvariant() } else { $SessionId.ToLowerInvariant() }
+    $fallbackName = '{0}_{1}-{2}.md' -f $slug, $CreatedAt.ToString('dd-HHmm'), $shortSession
+    $fallbackCandidate = Join-Path $TargetDir $fallbackName
+    if ((-not (Test-Path -LiteralPath $fallbackCandidate)) -or (@($ExistingSessionPaths) -contains $fallbackCandidate)) {
+        return $fallbackName
+    }
+
+    return '{0}_{1}-{2}-{3}.md' -f $slug, $CreatedAt.ToString('dd-HHmm'), $shortSession, 'dup'
+}

@@ -76,7 +76,9 @@ Codex is the primary automation path.
 Primary scripts:
 
 - `scripts/obsidian/sync-codex-sessions-to-obsidian.ps1`
+- `scripts/obsidian/cleanup-existing-codex-notes.ps1`
 - `scripts/obsidian/install-codex-obsidian-sync-task.ps1`
+- `scripts/obsidian/uninstall-codex-obsidian-sync-task.ps1`
 - `scripts/obsidian/test-codex-obsidian-sync-config.ps1`
 
 Convenience wrappers:
@@ -100,12 +102,20 @@ Imported fields include:
 Default note layout:
 
 - `Inbox/AI/Codex/YYYY/MM/`
-- filename format: `YYYY-MM-DD_HHmm_codex_<thread-slug>_<session-id>.md`
+- filename format: `<title-slug>_<day>-<time>.md`
+- example: `maak-nextcloud-sync-universeel_20-1743.md`
+- a minimal suffix is added only when a real collision would otherwise happen
 
 Preview a sync without writing notes:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\obsidian\sync-codex-sessions-to-obsidian.ps1 -PreviewOnly
+```
+
+Migrate older imported Codex notes to the current filename and formatting scheme:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\obsidian\cleanup-existing-codex-notes.ps1
 ```
 
 ## Automatic Codex Sync
@@ -114,7 +124,7 @@ Windows Task Scheduler is the default automation runner.
 
 - task name: `obsidian-prompt-sync-codex`
 - default cadence: every 15 minutes
-- launcher: `%USERPROFILE%\.codex\run-codex-obsidian-sync.cmd`
+- launcher: `%USERPROFILE%\.codex\run-codex-obsidian-sync.vbs`
 
 The installer validates:
 
@@ -124,7 +134,23 @@ The installer validates:
 - `CODEX_HOME` exists
 - sync script exists
 
+The installed task runs hidden, uses a below-normal process priority in background mode, and ignores overlapping runs so it stays less annoying on productivity and gaming machines.
+
 If you move the local repo clone, rerun the installer so the launcher and task use the new path.
+
+To remove the automation from a machine:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\obsidian\uninstall-codex-obsidian-sync-task.ps1
+```
+
+The uninstall script removes only:
+
+- the scheduled task
+- the generated launcher `.vbs`
+- the older `.cmd` launcher if that machine still has it
+
+It leaves the repo clone, `.env`, vault content, and local Codex session files in place.
 
 ## ChatGPT Flow
 

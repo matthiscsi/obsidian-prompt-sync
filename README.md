@@ -16,7 +16,9 @@ The repo itself is meant to be cloned locally on each machine. Only the generate
 ## Main Entry Points
 
 - `scripts/obsidian/sync-codex-sessions-to-obsidian.ps1`
+- `scripts/obsidian/cleanup-existing-codex-notes.ps1`
 - `scripts/obsidian/install-codex-obsidian-sync-task.ps1`
+- `scripts/obsidian/uninstall-codex-obsidian-sync-task.ps1`
 - `scripts/obsidian/test-codex-obsidian-sync-config.ps1`
 - `scripts/new-codex-note.ps1`
 - `scripts/new-chatgpt-note.ps1`
@@ -91,9 +93,42 @@ The default automatic path is Windows Task Scheduler plus the local Codex sessio
 
 - task name: `obsidian-prompt-sync-codex`
 - default cadence: every 15 minutes
-- launcher location: `%USERPROFILE%\.codex\run-codex-obsidian-sync.cmd`
+- launcher location: `%USERPROFILE%\.codex\run-codex-obsidian-sync.vbs`
 
 The launcher is generated from the local repo checkout and should be recreated by rerunning the installer after moving the repo.
+The installed task now runs hidden through `wscript.exe`, lowers the sync process priority, and ignores overlapping runs instead of stacking them.
+
+Codex notes now use a shorter readable filename format:
+
+- `<title-slug>_<day>-<time>.md`
+- example: `maak-nextcloud-sync-universeel_20-1743.md`
+
+The filename no longer includes `codex`, the full date prefix, or the session id in the common case. If two notes would collide, the scripts add a minimal suffix only when necessary.
+
+Remove the automation cleanly on a machine with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\obsidian\uninstall-codex-obsidian-sync-task.ps1
+```
+
+That removes:
+
+- the Windows scheduled task `obsidian-prompt-sync-codex`
+- the launcher file `%USERPROFILE%\.codex\run-codex-obsidian-sync.vbs`
+- the legacy launcher file `%USERPROFILE%\.codex\run-codex-obsidian-sync.cmd` if it exists
+
+It does not remove:
+
+- your repo clone
+- your local `.env`
+- your Obsidian notes
+- your `%USERPROFILE%\.codex` session data
+
+To migrate already-imported Codex notes to the current naming and formatting:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\obsidian\cleanup-existing-codex-notes.ps1
+```
 
 ## Manual Note Creation
 

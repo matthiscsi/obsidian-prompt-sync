@@ -5,12 +5,23 @@ param(
     [string]$CodexHome,
     [int]$MaxSessions = 200,
     [switch]$IncludeArchived,
+    [switch]$BackgroundMode,
     [switch]$PreviewOnly,
     [switch]$PassThru
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($BackgroundMode) {
+    $ProgressPreference = 'SilentlyContinue'
+
+    try {
+        [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
+    } catch {
+        # Keep going even if priority cannot be adjusted in the current session.
+    }
+}
 
 $commonPath = Join-Path $PSScriptRoot 'obsidian-sync-common.ps1'
 . $commonPath
@@ -87,6 +98,23 @@ function ConvertTo-ObsidianSafeInlineText {
     return $safe
 }
 
+function ConvertTo-ObsidianSafePlainText {
+    param([AllowNull()][string]$Value)
+
+    if ($null -eq $Value) {
+        return ''
+    }
+
+    $safe = $Value
+    $safe = [regex]::Replace($safe, '\[([^\]]+)\]\(([^)]+)\)', '$1 ($2)')
+    $safe = [regex]::Replace($safe, '(^|\s)#([A-Za-z0-9_/\-]+)', '$1`#$2')
+    $safe = ConvertTo-ObsidianSafeInlineText -Value $safe
+    $safe = $safe -replace '<', '&lt;'
+    $safe = $safe -replace '>', '&gt;'
+
+    return $safe
+}
+
 function ConvertTo-ObsidianSafeLines {
     param([AllowNull()][string]$Value)
 
@@ -94,7 +122,60 @@ function ConvertTo-ObsidianSafeLines {
         return @()
     }
 
-    return @(($Value -split "`r?`n") | ForEach-Object { ConvertTo-ObsidianSafeInlineText -Value $_ })
+    return @(($Value -split "`r?`n") | ForEach-Object { ConvertTo-ObsidianSafePlainText -Value $_ })
+}
+
+function Get-MarkdownFence {
+    param([string]$Content)
+
+    $matches = [regex]::Matches($Content, '`+')
+    $maxLength = 2
+    foreach ($match in $matches) {
+        if ($match.Length -gt $maxLength) {
+            $maxLength = $match.Length
+        }
+    }
+
+    return ('`' * ($maxLength + 1))
+}
+
+function ConvertTo-QuotedCodeBlockLines {
+    param(
+        [AllowNull()][string]$Value,
+        [string]$Language = 'text'
+    )
+
+    $content = if ($null -eq $Value) { '' } else { [string]$Value }
+    $content = $content -replace "`r", ''
+    if ([string]::IsNullOrWhiteSpace($content)) {
+        $content = '(empty)'
+    }
+
+    $fence = Get-MarkdownFence -Content $content
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add($fence + $Language)
+    foreach ($line in ($content -split "`n")) {
+        $lines.Add($line)
+    }
+    $lines.Add($fence)
+
+    return $lines
+}
+
+function Get-CompactSummaryText {
+    param([hashtable]$Session)
+
+    $thread = if ($Session.Contains('noteTitle') -and -not [string]::IsNullOrWhiteSpace($Session.noteTitle)) {
+        $Session.noteTitle.Trim()
+    } elseif ([string]::IsNullOrWhiteSpace($Session.threadName)) {
+        'Unnamed session'
+    } else {
+        $Session.threadName.Trim()
+    }
+    $project = if ([string]::IsNullOrWhiteSpace($Session.project)) { 'unknown project' } else { $Session.project.Trim() }
+    $status = if ([string]::IsNullOrWhiteSpace($Session.status)) { 'active' } else { $Session.status.Trim() }
+
+    return (ConvertTo-ObsidianSafePlainText -Value ("Codex session '{0}' for project '{1}' ({2})." -f $thread, $project, $status))
 }
 
 function Write-TextIfChanged {
@@ -152,31 +233,18 @@ function Get-ExistingSessionNotePaths {
 function Resolve-SessionNotePath {
     param(
         [string]$TargetDir,
-        [string]$PreferredFileName,
+        [hashtable]$Session,
         [string]$NotesRoot,
         [string]$SessionId
     )
 
-    $preferredPath = Join-Path $TargetDir $PreferredFileName
     $existingPaths = @(Get-ExistingSessionNotePaths -NotesRoot $NotesRoot -SessionId $SessionId | Select-Object -Unique)
-
-    if ($existingPaths.Count -eq 0) {
-        return [PSCustomObject]@{
-            notePath = $preferredPath
-            duplicatePaths = @()
-        }
-    }
-
-    $selectedPath = $preferredPath
-    if ($existingPaths -contains $preferredPath) {
-        $selectedPath = $preferredPath
-    } else {
-        $selectedPath = $existingPaths[0]
-    }
+    $preferredFileName = Get-CodexNoteFileName -Title $Session.noteTitle -CreatedAt ([datetimeoffset]::Parse($Session.createdAt)) -SessionId $SessionId -TargetDir $TargetDir -ExistingSessionPaths $existingPaths
+    $preferredPath = Join-Path $TargetDir $preferredFileName
 
     return [PSCustomObject]@{
-        notePath = $selectedPath
-        duplicatePaths = @($existingPaths | Where-Object { $_ -ne $selectedPath })
+        notePath = $preferredPath
+        duplicatePaths = @($existingPaths | Where-Object { $_ -ne $preferredPath })
     }
 }
 
@@ -346,6 +414,7 @@ function Get-SessionRecord {
     } else {
         'No visible transcript messages were extracted.'
     }
+    $noteTitle = Get-ReadableCodexTitle -ThreadName $threadName -FallbackText $summaryText
 
     $toolText = ((ConvertTo-BulletLines -Items @($toolNames | Select-Object -Unique) -Placeholder 'No tool calls captured.') -join [Environment]::NewLine)
     $pathText = ((ConvertTo-BulletLines -Items @($paths | Select-Object -Unique) -Placeholder 'No paths extracted.') -join [Environment]::NewLine)
@@ -357,6 +426,7 @@ function Get-SessionRecord {
         createdAt = $createdAt
         updatedAt = $updatedAt
         threadName = $threadName
+        noteTitle = $noteTitle
         cwd = $cwd
         model = $model
         project = $project
@@ -381,6 +451,7 @@ function New-SessionNoteContent {
     )
 
     $lines = New-Object System.Collections.Generic.List[string]
+    $summary = Get-CompactSummaryText -Session $Session
     $lines.Add('---')
     $lines.Add('source: ' + (ConvertTo-YamlSingleQuoted -Value 'codex'))
     $lines.Add('created: ' + (ConvertTo-YamlSingleQuoted -Value $Session.createdAt))
@@ -398,42 +469,49 @@ function New-SessionNoteContent {
     }
     $lines.Add('---')
     $lines.Add('')
-    $lines.Add('# ' + (ConvertTo-ObsidianSafeInlineText -Value $Session.threadName))
+    $lines.Add('# ' + (ConvertTo-ObsidianSafePlainText -Value $Session.noteTitle))
     $lines.Add('')
-    $lines.Add('## Samenvatting')
-    foreach ($line in (ConvertTo-ObsidianSafeLines -Value $Session.summaryText)) {
+    $lines.Add('> [!summary] Session Summary')
+    $lines.Add('> ' + $summary)
+    $lines.Add('')
+    $lines.Add('## Session Details')
+    $lines.Add('| Field | Value |')
+    $lines.Add('| --- | --- |')
+    $lines.Add('| Thread | ' + (ConvertTo-ObsidianSafePlainText -Value $Session.noteTitle) + ' |')
+    $lines.Add('| Session ID | `' + $Session.sessionId + '` |')
+    $lines.Add('| Status | `' + $Session.status + '` |')
+    $lines.Add('| Created | `' + $Session.createdAt + '` |')
+    $lines.Add('| Updated | `' + $Session.updatedAt + '` |')
+    $lines.Add('| Model | `' + $Session.model + '` |')
+    $lines.Add('| Working Directory | `' + (ConvertTo-ObsidianSafePlainText -Value $Session.cwd) + '` |')
+    $lines.Add('| Session File | `' + (ConvertTo-ObsidianSafePlainText -Value $Session.sessionPath) + '` |')
+    $lines.Add('')
+    $lines.Add('## Tools')
+    foreach ($line in ($Session.toolText -split "`r?`n")) {
+        $cleanLine = ConvertTo-ObsidianSafePlainText -Value $line
+        $cleanLine = $cleanLine -replace '^- ', ''
+        $lines.Add('- `' + $cleanLine + '`')
+    }
+    $lines.Add('')
+    $lines.Add('## Paths')
+    foreach ($line in (ConvertTo-QuotedCodeBlockLines -Value $Session.pathText -Language 'text')) {
         $lines.Add($line)
     }
     $lines.Add('')
-    $lines.Add('## Sessiedetails')
-    $lines.Add('- Thread: ' + (ConvertTo-ObsidianSafeInlineText -Value $Session.threadName))
-    $lines.Add('- Session ID: `' + $Session.sessionId + '`')
-    $lines.Add('- Status: `' + $Session.status + '`')
-    $lines.Add('- Created: `' + $Session.createdAt + '`')
-    $lines.Add('- Updated: `' + $Session.updatedAt + '`')
-    $lines.Add('- Model: `' + $Session.model + '`')
-    $lines.Add('- Working directory: `' + $Session.cwd + '`')
-    $lines.Add('- Source file: `' + $Session.sessionPath + '`')
-    $lines.Add('')
-    $lines.Add('## Gebruikte tools')
-    foreach ($line in ($Session.toolText -split "`r?`n")) {
-        $lines.Add((ConvertTo-ObsidianSafeInlineText -Value $line))
-    }
-    $lines.Add('')
-    $lines.Add('## Bestanden / paden')
-    foreach ($line in ($Session.pathText -split "`r?`n")) {
-        $lines.Add((ConvertTo-ObsidianSafeInlineText -Value $line))
-    }
-    $lines.Add('')
-    $lines.Add('## Commands / acties')
-    foreach ($line in ($Session.commandText -split "`r?`n")) {
-        $lines.Add((ConvertTo-ObsidianSafeInlineText -Value $line))
+    $lines.Add('## Commands')
+    foreach ($line in (ConvertTo-QuotedCodeBlockLines -Value $Session.commandText -Language 'powershell')) {
+        $lines.Add($line)
     }
     $lines.Add('')
     $lines.Add('## Transcript')
-    foreach ($line in ($Session.transcriptText -split "`r?`n")) {
-        $lines.Add((ConvertTo-ObsidianSafeInlineText -Value $line))
+    $lines.Add('<details>')
+    $lines.Add('<summary>Open raw transcript</summary>')
+    $lines.Add('')
+    foreach ($line in (ConvertTo-QuotedCodeBlockLines -Value $Session.transcriptText -Language 'text')) {
+        $lines.Add($line)
     }
+    $lines.Add('')
+    $lines.Add('</details>')
 
     return (Join-MarkdownLines -Lines $lines)
 }
@@ -460,18 +538,19 @@ foreach ($sessionFile in $sessionFiles) {
 
     $createdAt = [datetimeoffset]::Parse($session.createdAt)
     $targetDir = Join-Path $resolvedVaultPath (Join-Path $NotesDir ('{0}/{1}' -f $createdAt.ToString('yyyy'), $createdAt.ToString('MM')))
-    $fileName = '{0}_codex_{1}_{2}.md' -f $createdAt.ToString('yyyy-MM-dd_HHmm'), (ConvertTo-Slug -Value $session.threadName), $session.sessionId.Substring(0, 8)
-    $resolvedNote = Resolve-SessionNotePath -TargetDir $targetDir -PreferredFileName $fileName -NotesRoot $notesRoot -SessionId $session.sessionId
+    $resolvedNote = Resolve-SessionNotePath -TargetDir $targetDir -Session $session -NotesRoot $notesRoot -SessionId $session.sessionId
     $notePath = $resolvedNote.notePath
     $content = New-SessionNoteContent -Session $session
     $updated = Write-TextIfChanged -Path $notePath -Content $content -PreviewOnly:$PreviewOnly
     $removedConflictCopies = @(Remove-ConflictCopies -Paths $resolvedNote.duplicatePaths -PreviewOnly:$PreviewOnly)
+    $renamed = @($resolvedNote.duplicatePaths | Where-Object { $_ -ne $notePath }).Count -gt 0
 
     $results.Add([PSCustomObject]@{
         sessionId = $session.sessionId
-        threadName = $session.threadName
+        threadName = $session.noteTitle
         notePath = $notePath
         updated = $updated
+        renamed = $renamed
         conflictCopiesRemoved = @($removedConflictCopies).Count
         previewOnly = [bool]$PreviewOnly
         status = $session.status
@@ -482,10 +561,11 @@ if ($PassThru) {
     $results
 } else {
     $updatedCount = @($results | Where-Object { $_.updated }).Count
+    $renamedCount = @($results | Where-Object { $_.renamed }).Count
     $removedConflictCopyCount = (@($results | Measure-Object -Property conflictCopiesRemoved -Sum).Sum)
     if ($PreviewOnly) {
-        Write-Host ('Previewed {0} Codex sessions. {1} notes would be created or updated. {2} conflict copies would be removed.' -f $results.Count, $updatedCount, $removedConflictCopyCount)
+        Write-Host ('Previewed {0} Codex sessions. {1} notes would be created or updated, {2} notes would be renamed, and {3} conflict copies would be removed.' -f $results.Count, $updatedCount, $renamedCount, $removedConflictCopyCount)
     } else {
-        Write-Host ('Processed {0} Codex sessions. Updated {1} Obsidian notes and removed {2} conflict copies.' -f $results.Count, $updatedCount, $removedConflictCopyCount)
+        Write-Host ('Processed {0} Codex sessions. Updated {1} Obsidian notes, renamed {2} notes, and removed {3} conflict copies.' -f $results.Count, $updatedCount, $renamedCount, $removedConflictCopyCount)
     }
 }
